@@ -25,7 +25,11 @@ jobs:
                   $ErrorActionPreference="Stop"
                   try{
                     $out=[IO.Path]::Combine($env:TEMP,"probe$PID.exe")
-                    Add-Type -TypeDefinition "public class A { public static void Main() {} }" -OutputAssembly $out -OutputType ConsoleApplication
+                    $cp=New-Object System.CodeDom.Compiler.CompilerParameters
+                    $cp.TempFiles=[System.CodeDom.Compiler.TempFileCollection]::new($env:TEMP,$false)
+                    $cp.OutputAssembly=$out
+                    $cp.GenerateExecutable=$true
+                    Add-Type -TypeDefinition "public class A { public static void Main() {} }" -CompilerParameters $cp
                     Write-Host "pass $env:TEMP"
                   }catch{Write-Host "fail $env:TEMP"; Write-Host $_.Exception.ToString()}
                 '
