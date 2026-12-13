@@ -1,0 +1,20 @@
+name: Verify in-memory compilation on Windows
+on:
+  push:
+    branches: [verify/in-memory-4884]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm run build -w packages/daemon
+      - run: npm run test -w packages/daemon -- test/windows-in-memory-add-type-temp.test.ts --reporter=verbose
