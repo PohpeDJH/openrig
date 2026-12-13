@@ -16,4 +16,5 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --ignore-scripts
+      - run: npm run build -w packages/daemon
       - run: npm run test -w packages/daemon -- test/windows-owned-text-temp.test.ts --reporter=verbose
