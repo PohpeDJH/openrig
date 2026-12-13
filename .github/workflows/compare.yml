@@ -1,0 +1,33 @@
+name: Windows compilation path comparison
+on:
+  push:
+    branches: [verify/owned-text-4883]
+permissions: {}
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - shell: powershell
+        run: |
+          [Text.Encoding]::Default.CodePage
+          $fso=New-Object -ComObject Scripting.FileSystemObject
+          foreach($parent in @($env:RUNNER_TEMP,"$env:LOCALAPPDATA\Temp")){
+            foreach($name in @('plain','用户 临时 abc','openrig-用户 临时-abc')){
+              $dir=[IO.Directory]::CreateDirectory("$parent\$name\.openrig-private-$([guid]::NewGuid())").FullName
+              $short=$fso.GetFolder($dir).ShortPath
+              Write-Host "long $dir short $short"
+              foreach($path in @($dir,$short)){
+                $env:TEMP=$env:TMP=$path
+                $env:PROBE_LONG=$dir
+                powershell.exe -NoProfile -NonInteractive -Command '
+                  $ErrorActionPreference="Stop"
+                  try{
+                    $out=[IO.Path]::Combine($env:TEMP,"probe$PID.exe")
+                    Add-Type -TypeDefinition "public class A { public static void Main() {} }" -OutputAssembly $out -OutputType ConsoleApplication
+                    Write-Host "pass $env:TEMP"
+                  }catch{Write-Host "fail $env:TEMP"; Write-Host $_.Exception.ToString()}
+                '
+              }
+            }
+          }
