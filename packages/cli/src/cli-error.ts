@@ -1,0 +1,226 @@
+// Slice 15 (OPR.0.4.7.15) — the ONE shared CLI error/exit path.
+//
+// Commander's default is to print a plain-text usage/validation error to stderr
+// and exit — so a `--json` (or `-o json`) consumer parsing stdout gets nothing
+// parseable and cannot tell success from failure. This wraps parse so that:
+//   - validation/usage errors (missing required option, unknown option, an
+//     InvalidArgumentError from a custom option parser — e.g. bad --limit / -o)
+//     become a machine-readable JSON error object on stdout WITH a nonzero exit
+//     when the invocation asked for JSON; otherwise the normal plain-text
+//     stderr behavior is preserved;
+//   - `--help`/`--version` (Commander "clean" exits, exitCode 0) pass through.
+// One class-fix at the entry, not per-command patches.
+import type { Command } from "commander";
+import { InvalidArgumentError } from "commander";
+import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
+import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
+import { resetSenderSession } from "./sender-identity.js";
+
+/**
+ * Commander option parser — a positive integer (>= 1). Rejects negative, zero,
+ * and non-numeric values (finding 4). Throws InvalidArgumentError, which the
+ * shared error path (below) renders as a JSON error under `--json`.
+ */
+export function positiveIntArg(value: string): number {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) {
+    throw new InvalidArgumentError(`must be a positive integer (>= 1); got '${value}'`);
+  }
+  return n;
+}
+
+/** Commander option parser factory — the value must be one of `allowed` (finding 3). */
+export function enumArg(allowed: readonly string[]): (value: string) => string {
+  return (value: string): string => {
+    if (!allowed.includes(value)) {
+      throw new InvalidArgumentError(`must be one of: ${allowed.join(", ")}; got '${value}'`);
+    }
+    return value;
+  };
+}
+
+/** True when the invocation requested machine output (`--json` or `-o/--output/--format json`). */
+export function wantsJsonOutput(argv: readonly string[]): boolean {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--") break;
+    if (a === "--json") return true;
+    if ((a === "-o" || a === "--output" || a === "--format") && argv[i + 1] === "json") return true;
+    if (a === "-ojson" || /^(?:-o|--output|--format)=json$/.test(a)) return true;
+  }
+  return false;
+}
+
+interface CommanderLikeError {
+  code?: string;
+  exitCode?: number;
+  message?: string;
+}
+
+/** Commander's non-error terminations (help/version) — exit cleanly, no error object. */
+export function isCleanCommanderExit(err: unknown): boolean {
+  const e = err as CommanderLikeError;
+  return (
+    e?.code === "commander.helpDisplayed" ||
+    e?.code === "commander.version" ||
+    e?.code === "commander.help" ||
+    (typeof e?.exitCode === "number" && e.exitCode === 0)
+  );
+}
+
+export function formatCliError(err: unknown): { ok: false; error: { code: string; message: string } } {
+  const e = err as CommanderLikeError;
+  const message = (e?.message ?? String(err)).replace(/^error:\s*/i, "").trim();
+  return { ok: false, error: { code: e?.code ?? "cli_error", message } };
+}
+
+/** Recursively give every command exitOverride so parse errors throw instead of exiting. */
+export function applyExitOverride(program: Command): void {
+  const walk = (cmd: Command) => {
+    cmd.exitOverride();
+    for (const sub of cmd.commands) walk(sub);
+  };
+  walk(program);
+}
+
+export interface RunProgramIo {
+  out?: (line: string) => void; // stdout (JSON error object)
+  err?: (line: string) => void; // stderr (plain-text error)
+  exit?: (code: number) => void; // process exit
+}
+
+/**
+ * Response-integrity render: a daemon transport failure (bad-response /
+ * slow-response / no-connect) becomes the repo's 3-part fact/consequence/action
+ * error in BOTH json and human modes (Commander's writeErr does NOT fire for an
+ * error thrown inside an action, so a human run would otherwise be SILENT).
+ * Returns true when it handled `e`. A bad/slow response is NEVER rendered with
+ * daemon-not-running language — the request was delivered; the outcome is unknown.
+ * JSON also carries a stable `code` and the `outcome` (#4101), so a script can tell a daemon that didn't answer in
+ * time from one it couldn't reach, and neither from an empty result; the prose and the exit status are unchanged.
+ */
+export function renderDaemonTransportError(
+  e: unknown,
+  io: { out: (l: string) => void; err: (l: string) => void; json: boolean },
+): boolean {
+  let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
+  // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
+  if (e instanceof DaemonResponseError) {
+    parts = {
+      code: "daemon_bad_response",
+      outcome: "unknown",
+      fact: e.message,
+      consequence: "The command's outcome is UNKNOWN — it may or may not have been applied.",
+      action:
+        "Re-check current state (e.g. 'rig queue show <id>'); if it repeats, inspect daemon health with 'rig daemon status' and the daemon logs. This is a bad response, not a stopped daemon.",
+    };
+  } else if (e instanceof DaemonTimeoutError) {
+    parts = {
+      code: "daemon_timeout",
+      outcome: "unknown",
+      fact: e.message,
+      consequence: "The command's outcome is UNKNOWN — the daemon did not answer in time.",
+      action:
+        "Check the command's effect before any retry, then inspect daemon load with 'rig status' and the daemon logs if it remains slow. This is a slow response, not a stopped daemon.",
+    };
+  } else if (e instanceof DaemonConnectionError) {
+    // A lost response does not prove nondelivery, even when a command did not annotate its write.
+    const write = e.writeOutcome === "unknown";
+    const unknownOutcome = write || requestMayHaveArrived(e);
+    // Only a write that annotated its outcome has a recovery ID to reconcile; any other request is checked by its effect.
+    const reconcile = write
+      ? "Reconcile using the recovery ID before any retry. A lost connection does not prove the write failed."
+      : "Then check the command's effect before repeating it; a read is safe to repeat.";
+    const delivery = write
+      ? "The command's outcome is UNKNOWN — no usable response confirmed whether the write was applied."
+      : unknownOutcome
+        ? "The command's outcome is UNKNOWN — the connection was lost before a usable response, so the request may have reached the daemon."
+        : "The command was not delivered.";
+    // #275: a connection this machine blocked (EPERM/EACCES) is not a stopped daemon.
+    const blocked = isBlockedConnectionCode(e.causeCode) ? blockedConnectionGuidance(e.causeCode) : undefined;
+    parts = {
+      code: blocked ? "daemon_connection_blocked" : unknownOutcome ? "daemon_connection_lost" : "daemon_unreachable",
+      outcome: unknownOutcome ? "unknown" : "not_delivered",
+      fact: e.message,
+      consequence: blocked ? `${delivery} ${blocked.consequence}` : delivery,
+      action: blocked
+        ? (unknownOutcome ? `${blocked.action} ${reconcile}` : blocked.action)
+        : unknownOutcome
+          ? `Check 'rig daemon status' on the affected host; if it is down, start it with 'rig daemon start'. ${reconcile}`
+          : "Confirm the daemon is reachable with 'rig daemon status'; if it is down, start it with 'rig up' or 'rig daemon start'.",
+      ...(e.causeCode ? { causeCode: e.causeCode } : {}),
+    };
+  }
+  if (!parts) return false;
+  if (io.json) {
+    // `message`, as in every other CLI error ({ ok, error: { code, message } }), so one reader covers them all.
+    const { code, outcome, ...rest } = parts;
+    io.out(JSON.stringify({ ok: false, error: { code, outcome, message: parts.fact, ...rest } }));
+  } else {
+    io.err(parts.fact);
+    io.err(`  ${parts.consequence}`);
+    io.err(`  ${parts.action}`);
+  }
+  return true;
+}
+
+/** For a command's own catch around a daemon request: renders a daemon transport error as the shared
+ *  path does (a timeout says the outcome is unknown and to check its effect before any retry) and returns
+ *  true; returns false for any other error, which the caller reports as before. */
+export function renderCaughtTransportError(e: unknown, json = false): boolean {
+  return renderDaemonTransportError(e, { out: (l) => console.log(l), err: (l) => console.error(l), json });
+}
+
+/**
+ * Parse+run the program through the shared error path. Injectable IO for tests.
+ * Returns the process exit code (0 on success / clean help/version).
+ */
+export async function runProgram(program: Command, argv: string[], io: RunProgramIo = {}): Promise<number> {
+  const out = io.out ?? ((l: string) => process.stdout.write(l + "\n"));
+  const err = io.err ?? ((l: string) => process.stderr.write(l + "\n"));
+  const exit = io.exit ?? ((c: number) => process.exit(c));
+  const json = wantsJsonOutput(argv.slice(2));
+
+  applyExitOverride(program);
+  // Suppress Commander's own plain-text stderr write when JSON was requested, so a
+  // `--json` failure emits ONLY the JSON error object (below). Non-JSON keeps the
+  // familiar stderr text. Applied to the whole command tree. `commanderWrote` records whether
+  // Commander itself wrote an error, so the catch below can tell what is still unprinted.
+  let commanderWrote = false;
+  const suppressErr = (cmd: Command) => {
+    cmd.configureOutput({ writeErr: (str: string) => { commanderWrote = true; if (!json) err(str.replace(/\n$/, "")); } });
+    for (const sub of cmd.commands) suppressErr(sub);
+  };
+  suppressErr(program);
+
+  // Each run starts clean: an earlier in-process run's failure isn't this run's status, and its sender isn't this run's.
+  process.exitCode = undefined;
+  resetSenderSession();
+  try {
+    await program.parseAsync(argv);
+    // An action's own failure sets process.exitCode. It's returned, not passed to process.exit(), which can drop output
+    // still being written to a pipe; the process ends with process.exitCode.
+    return typeof process.exitCode === "number" ? process.exitCode : 0;
+  } catch (e) {
+    if (isCleanCommanderExit(e)) return 0;
+    // Response-integrity: render daemon transport failures honestly (3-part, both
+    // modes, honest nonzero exit) before the generic path — otherwise a thrown
+    // bad-response/timeout is cryptic under --json and SILENT for a human run.
+    if (renderDaemonTransportError(e, { out, err, json })) {
+      exit(1);
+      return 1;
+    }
+    const code = (e as CommanderLikeError)?.exitCode ?? 1;
+    if (json) {
+      out(JSON.stringify(formatCliError(e)));
+    } else if (!commanderWrote) {
+      // Commander writes the errors it raises through configureOutput.writeErr above. Anything it
+      // did not write (a plain Error from an option parser, or any error an action throws, even a
+      // CommanderError such as InvalidArgumentError) reaches here unprinted; say it, so a human run
+      // never fails silently.
+      err(`error: ${formatCliError(e).error.message}`);
+    }
+    exit(code || 1);
+    return code || 1;
+  }
+}

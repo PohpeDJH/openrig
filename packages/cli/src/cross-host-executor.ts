@@ -1,0 +1,301 @@
+import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
+import type { HostEntry } from "./host-registry.js";
+
+/**
+ * Structured result of a cross-host command. Distinguishes SSH-layer failures
+ * (couldn't reach the remote shell) from remote-command failures (reached the
+ * remote shell, but the command itself returned non-zero). This distinction
+ * is load-bearing: collapsing both into "failed" hides the operational
+ * difference between "fix your SSH" and "fix your remote rig daemon."
+ */
+export type CrossHostResult =
+  | { ok: true; failedStep: "none"; stdout: string; stderr: string; remoteExitCode: 0 }
+  | { ok: false; failedStep: "ssh-unreachable"; sshStderr: string }
+  | { ok: false; failedStep: "permission-gate"; sshStderr: string; hint?: string }
+  | { ok: false; failedStep: "remote-daemon-unreachable"; stdout: string; stderr: string; remoteExitCode: number }
+  | { ok: false; failedStep: "remote-command-failed"; stdout: string; stderr: string; remoteExitCode: number }
+  // D13 — the remote shell could not RESOLVE the command (exit 127 / command not found):
+  // its own step with a teaching hint, never a generic remote-command-failed.
+  | { ok: false; failedStep: "remote-command-not-found"; stdout: string; stderr: string; remoteExitCode: number; hint: string };
+
+export type { FailedStep } from "./cross-host-types.js";
+
+/** #3269: how long an ssh process has to close after the timeoutMs SIGTERM before it gets SIGKILL. */
+export const KILL_GRACE_MS = 2_000;
+
+/**
+ * Pluggable spawn function for testing. The default uses Node's
+ * `child_process.spawn` directly. Tests inject a mock that returns a
+ * controllable process-like object.
+ */
+export type SpawnFn = (
+  command: string,
+  args: readonly string[],
+) => ChildProcess;
+
+/** Set on a `rig send` the SSH relay runs on the seat's host for a caller on this one: that `rig send` tells its daemon the
+ *  send came from another host, so the receipt printed back here offers no queue create made from here (routes/transport.ts). */
+export const SEND_FROM_ANOTHER_HOST_ENV = "OPENRIG_SEND_FROM_ANOTHER_HOST";
+
+export interface RunCrossHostCommandOpts {
+  /** Optional stdin to write to the spawned ssh process (forwarded to remote stdin). */
+  stdin?: string;
+  /** Inject a non-default spawn function (used in tests). */
+  spawn?: SpawnFn;
+  /** Connect timeout in seconds for the underlying ssh invocation. Default: 10. */
+  connectTimeoutSeconds?: number;
+  /**
+   * A2 (P23) HTTP/SSH origin parity: the ORIGIN's identity triple (member@rig@selfHostId), composed by
+   * the caller from the seat env + this host's selfHostId (an upstream triple preserved verbatim, never
+   * re-stamped). When present, it is prefixed as `OPENRIG_SESSION_NAME=<triple>` INSIDE the remote
+   * `sh -lc` line so the remote's DaemonClient stamps the ORIGIN identity (matching A4's HTTP header) —
+   * the SSH relay would otherwise resolve its OWN seat and degrade attribution. Absent ⇒ no prefix
+   * (byte-unchanged). This is a DERIVED origin, never a caller-supplied identity claim.
+   */
+  originTriple?: string;
+  /** #3269: stop the ssh process after this long and report `ssh-unreachable` (timed out), for a caller that must not
+   *  wait on one host for ever. Absent: no limit beyond the connect timeout (unchanged). A remote command that changed
+   *  something before the limit may still have done so. */
+  timeoutMs?: number;
+  /** A `rig send` relayed for a caller on this host: prefixed as `OPENRIG_SEND_FROM_ANOTHER_HOST=1` inside the remote
+   *  `sh -lc` line, after any origin, so the remote CLI tells its daemon (see SEND_FROM_ANOTHER_HOST_ENV). Absent ⇒ no
+   *  prefix. An older remote CLI ignores the variable. */
+  fromAnotherHost?: boolean;
+}
+
+/**
+ * Run a remote rig command via single-hop ssh. Returns a structured result
+ * that maps each failure mode named in the dossier to a distinct
+ * `failedStep` value.
+ *
+ * Important: this function does NOT collapse remote `--verify` semantics into
+ * the SSH exit code. Callers that pass `--verify` get the remote command's
+ * stdout (containing `Verified: yes`/`no`) verbatim; the remote rig is
+ * authoritative on verification. SSH success (exit 0) just means "we reached
+ * the remote shell and it ran the command", not "the verify passed."
+ */
+export async function runCrossHostCommand(
+  host: HostEntry,
+  argv: readonly string[],
+  opts: RunCrossHostCommandOpts = {},
+): Promise<CrossHostResult> {
+  if (host.transport !== "ssh") {
+    return {
+      ok: false,
+      failedStep: "ssh-unreachable",
+      sshStderr: `host '${host.id}': transport '${host.transport}' is not ssh; use HTTP transport for this host`,
+    };
+  }
+  const sshHost = host;
+  if (argv.length === 0) {
+    return {
+      ok: false,
+      failedStep: "ssh-unreachable",
+      sshStderr: "internal: empty argv passed to runCrossHostCommand",
+    };
+  }
+
+  const sshOpts: string[] = [];
+  if (host.user) {
+    sshOpts.push("-l", host.user);
+  }
+  const connectTimeout = opts.connectTimeoutSeconds ?? 10;
+  sshOpts.push("-o", `ConnectTimeout=${connectTimeout}`);
+  // No BatchMode — operators may legitimately use password / interactive auth.
+  // Stay deferential to ~/.ssh/config defaults.
+
+  // D13 — ssh runs the remote command in a NON-login shell (no operator PATH → `rig`
+  // exits 127 on nvm/npm-global installs). Run it under `sh -lc` so the operator's own
+  // login PATH resolves it — one exec, zero config; `sh` exists everywhere POSIX.
+  // A2 (P23): when the caller supplies the ORIGIN triple, prefix `OPENRIG_SESSION_NAME=<triple>`
+  // INSIDE the sh -lc line so the remote's rig derives the ORIGIN identity, not its own seat. The
+  // prefix rides the SAME shellQuote layer as the argv; absent ⇒ byte-unchanged from D13.
+  const quotedArgv = argv.map(shellQuote).join(" ");
+  const innerCommand = [
+    ...(opts.originTriple ? [`OPENRIG_SESSION_NAME=${shellQuote(opts.originTriple)}`] : []),
+    ...(opts.fromAnotherHost ? [`${SEND_FROM_ANOTHER_HOST_ENV}=1`] : []),
+    quotedArgv,
+  ].join(" ");
+  const remoteCommandLine = `sh -lc ${shellQuote(innerCommand)}`;
+  // SEP-1: `--` ends ssh's own option parsing, so a target that begins with `-` reaches ssh as the
+  // destination instead of being read as one more option. That misreading is the harm: `-V`, for
+  // instance, is ssh's own version flag, parsed and exited 0 before any connection, which this
+  // executor would count as a success with no remote command run. With the separator, ssh rejects
+  // the name itself.
+  const fullArgs = [...sshOpts, "--", sshHost.target, remoteCommandLine];
+
+  const spawn = opts.spawn ?? (nodeSpawn as unknown as SpawnFn);
+  const child = spawn("ssh", fullArgs);
+
+  let stdout = "";
+  let stderr = "";
+  // #3269: ssh that exits before reading stdin (a refused login) closes the pipe; the write's EPIPE is recorded with the
+  // rest of stderr, never thrown as an unhandled error. (Test doubles may give a stdin without `on`.)
+  if (child.stdin && typeof child.stdin.on === "function") {
+    child.stdin.on("error", (err: Error) => { stderr += `\n[stdin error] ${err.message}`; });
+  }
+  if (opts.stdin !== undefined && child.stdin) {
+    child.stdin.write(opts.stdin);
+    child.stdin.end();
+  } else if (child.stdin) {
+    child.stdin.end();
+  }
+
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
+  if (child.stdout) {
+    child.stdout.on("data", (chunk: Buffer | string) => {
+      stdout += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+    });
+  }
+  if (child.stderr) {
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      stderr += typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+    });
+  }
+
+  let timedOut = false;
+  let ended = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  // The first of close, error or the end of the grace period settles; later events are ignored.
+  let settle: (code: number) => void = () => {};
+  const settled = new Promise<number>((resolve) => {
+    settle = (code) => {
+      if (ended) return;
+      ended = true;
+      resolve(code);
+    };
+  });
+  child.on("close", (code: number | null) => settle(code ?? -1));
+  child.on("error", (err: Error) => {
+    if (!ended) stderr += `\n[spawn error] ${err.message}`;
+    // After the limit asked the child to stop, an error (a failed signal, say) doesn't settle the call: the grace timer
+    // still forces SIGKILL and stream cleanup unless the child closes first.
+    if (!timedOut) settle(-1);
+  });
+  // SIGTERM first; an ssh that hasn't closed KILL_GRACE_MS later gets SIGKILL, so the limit really ends it. The call
+  // settles then without waiting for close: a helper holding a stdio stream open could delay close for ever.
+  const timer = opts.timeoutMs !== undefined
+    ? setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => {
+        if (ended) return;
+        child.kill("SIGKILL");
+        settle(-1);
+        // Release the pipes and the handle so they can't keep this process alive.
+        for (const stream of [child.stdin, child.stdout, child.stderr]) {
+          if (stream && typeof stream.destroy === "function") stream.destroy();
+        }
+        if (typeof child.unref === "function") child.unref();
+      }, KILL_GRACE_MS);
+    }, opts.timeoutMs)
+    : undefined;
+  const exitCode = await settled;
+  if (timer) clearTimeout(timer);
+  if (killTimer) clearTimeout(killTimer);
+
+  stdout += stdoutDecoder.end();
+  stderr += stderrDecoder.end();
+  if (timedOut) {
+    return { ok: false, failedStep: "ssh-unreachable", sshStderr: `timed out after ${opts.timeoutMs} ms; the remote command may still have run${stderr.trim() ? `\n${stderr.trim()}` : ""}` };
+  }
+  return classifyResult(exitCode, stdout, stderr);
+}
+
+/**
+ * Map the spawned ssh exit code + stderr signature to a structured result.
+ *
+ * - Exit 0 → success.
+ * - Exit 255 → ssh-layer failure. If stderr matches a known permission/auth
+ *   gate (Permission denied, Keychain, host key verification), classify as
+ *   `permission-gate` with inline guidance for the reported SSH failure.
+ *   Otherwise classify as `ssh-unreachable`.
+ * - Any other non-zero → ssh succeeded but the remote rig command failed.
+ *   If the remote stderr matches the daemon-not-running signature, classify
+ *   as `remote-daemon-unreachable`; otherwise `remote-command-failed`.
+ */
+export function classifyResult(exitCode: number, stdout: string, stderr: string): CrossHostResult {
+  if (exitCode === 0) {
+    return { ok: true, failedStep: "none", stdout, stderr, remoteExitCode: 0 };
+  }
+  if (exitCode === 255 || exitCode === -1) {
+    if (looksLikePermissionGate(stderr)) {
+      return {
+        ok: false,
+        failedStep: "permission-gate",
+        sshStderr: stderr,
+        hint: "Check the registered host/user and the SSH error. For authentication errors, inspect availability of the intended key, agent or Keychain in this process. For host-key or signature-algorithm errors, confirm the expected fingerprint or supported key type with the host owner; keep host verification enabled.",
+      };
+    }
+    return { ok: false, failedStep: "ssh-unreachable", sshStderr: stderr };
+  }
+  // D13 — resolution failure is its own loud class (127 or the not-found signature).
+  if (exitCode === 127 || /command not found/i.test(stderr)) {
+    return {
+      ok: false,
+      failedStep: "remote-command-not-found",
+      stdout,
+      stderr,
+      remoteExitCode: exitCode,
+      hint: "The remote login PATH does not resolve `rig`. Check the remote install (nvm/npm-global in the login profile); a hosts.yaml rigPath override is the escape hatch if the profile cannot carry it.",
+    };
+  }
+  if (looksLikeDaemonUnreachable(stderr) || looksLikeDaemonUnreachable(stdout)) {
+    return {
+      ok: false,
+      failedStep: "remote-daemon-unreachable",
+      stdout,
+      stderr,
+      remoteExitCode: exitCode,
+    };
+  }
+  return {
+    ok: false,
+    failedStep: "remote-command-failed",
+    stdout,
+    stderr,
+    remoteExitCode: exitCode,
+  };
+}
+
+const PERMISSION_GATE_PATTERNS = [
+  /Permission denied/i,
+  /Host key verification failed/i,
+  /Keychain/i,
+  /Could not request authentication agent/i,
+  /no mutual signature algorithm/i,
+];
+
+// OPR.0.4.4.18: exported so `rig file` classifies rsync stderr with the SAME
+// signature (single-source classification per arch ruling — never a second
+// pattern copy). Behavior unchanged.
+export function looksLikePermissionGate(stderr: string): boolean {
+  return PERMISSION_GATE_PATTERNS.some((re) => re.test(stderr));
+}
+
+const DAEMON_UNREACHABLE_PATTERNS = [
+  /Daemon not running/i,
+  /Failed to fetch .* from daemon/i,
+  /ECONNREFUSED.*localhost/i,
+];
+
+function looksLikeDaemonUnreachable(text: string): boolean {
+  return DAEMON_UNREACHABLE_PATTERNS.some((re) => re.test(text));
+}
+
+/**
+ * Single-quote shell escaping. Wraps the input in single quotes, escaping
+ * any embedded single quotes via `'\''`. Safe for passing as a single arg
+ * to a remote POSIX shell.
+ */
+export function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** A word the shell reads as itself is left as it is; anything else is quoted with shellQuote. A name that needed no
+ *  quoting prints exactly as before. */
+export function shellWord(s: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : shellQuote(s);
+}

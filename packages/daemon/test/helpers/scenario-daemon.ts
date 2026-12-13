@@ -1,0 +1,267 @@
+/**
+ * Slice 51-02 (L2 test-system) — the forced-local scenario daemon lifecycle.
+ *
+ * The hermetic helper SPAWNS a real scenario-local daemon via the shipped `rig`
+ * bin under the scrubbed scratch env, and the runner drives it with real
+ * `rig … --json` subprocesses. This proves the env-discipline at a real process
+ * boundary (a direct in-process method call would not be a transport proof) and
+ * makes the assertions read exactly what a user/agent observes (product-is-truth).
+ *
+ * The `rig` bin is a SINGLE injectable seam (`rigBin`) so 51-04 container-mode can
+ * point it at the container's installed `rig` without touching this host-mode
+ * contract.
+ */
+
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync, readlinkSync } from "node:fs";
+import net from "node:net";
+import { join } from "node:path";
+import { processStartToken } from "../../../cli/src/daemon-start-lock.js";
+import { DAEMON_START_COMMAND_TIMEOUT_MS, DAEMON_STOP_WAIT_MS } from "../../src/daemon-shutdown.js";
+import { assertNoForeignDaemon, type HermeticScaffold } from "./hermetic-env.js";
+
+export interface RigResult {
+  stdout: string;
+  stderr: string;
+  code: number;
+}
+
+/** A running scenario-local daemon + how to read it + how to tear it down. */
+export interface ScenarioDaemon {
+  /** The ephemeral port the daemon is listening on. */
+  port: number;
+  /** http://127.0.0.1:<port> */
+  baseUrl: string;
+  /**
+   * Environment for shipped read/write subprocesses: the scaffold's scrubbed
+   * scratch env with OPENRIG_URL pointed at THIS daemon (the helper's own — not a
+   * foreign target).
+   */
+  readEnv: Record<string, string | undefined>;
+  /**
+   * SIGTERM the scenario-local daemon (the `daemon: {op: sigterm}` verb) — kills
+   * it via the shipped `rig daemon stop`; the scaffold is KEPT so a restart can
+   * re-spawn through the same guarantees. Idempotent.
+   */
+  sigterm: () => Promise<void>;
+  /**
+   * Restart the scenario-local daemon (the `daemon: {op: restart}` verb) — ensures
+   * it is down, then RE-SPAWNS on the same port/db/scratch env, i.e. through the
+   * SAME forced-local/scratch/fail-closed guarantees (single owner, no second
+   * lifecycle path). Distinct from a seat-level restart, which never touches it.
+   */
+  restart: () => Promise<void>;
+  /** Stop the daemon (via the shipped `rig daemon stop`) and remove the scaffold. */
+  stop: () => Promise<void>;
+  /**
+   * L6 STEP-0 — translate a HOST topology path to a path the daemon can read. Host-mode omits this
+   * (identity: the daemon reads the host path directly). CONTAINER-mode implements it by staging the
+   * topology's directory INTO the container and returning the in-container path, so `rig up` is never
+   * handed a host-absolute path a container daemon cannot resolve ("Source not found").
+   */
+  stageTopology?: (hostTopologyPath: string) => Promise<string>;
+}
+
+export interface SpawnScenarioDaemonOptions {
+  /** Path to the shipped `rig` bin (the single injectable invocation seam). */
+  rigBin: string;
+  /** Override the port (default: an ephemeral free port). */
+  port?: number;
+  /** Per-invocation timeout for `rig` subprocesses (ms). The start itself gets the product's own start budget. */
+  timeoutMs?: number;
+}
+
+/**
+ * Stop the daemon child a failed start left, when `rig daemon stop` couldn't: it acts only on a listener that answers
+ * or times out, so a child that never listened stays. Signals only the child this scaffold's own start reservation
+ * names, and only while its start token and pid namespace still read as the recorded ones. The child is gone only on
+ * positive evidence: no such PID, or the PID now has another start token. A token that can't be read proves neither.
+ * Returns why the child isn't confirmed gone, or undefined once it is.
+ */
+async function stopReservedChild(scaffold: HermeticScaffold): Promise<string | undefined> {
+  const reservation = readFileSync(join(scaffold.openrigHome, "daemon-start.lock"), "utf8").split("\n").filter(Boolean)
+    .map((line) => JSON.parse(line)).find((record) => record.childPid !== undefined);
+  const { childPid: pid, startToken, pidNamespace } = reservation ?? {};
+  if (!Number.isSafeInteger(pid) || pid <= 1 || !startToken) return "no start reservation identifies its process; no signal sent";
+  const ownNamespace = process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : "host";
+  if (pidNamespace !== ownNamespace) return `PID ${pid} is numbered in another pid namespace; no signal sent`;
+  const absent = () => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  };
+  const isChild = () => processStartToken(pid) === startToken;
+  if (!isChild()) return absent() ? undefined : `PID ${pid} isn't shown to be the reserved child; no signal sent`;
+  const gone = () => {
+    if (absent()) return true;
+    const token = processStartToken(pid);
+    return token !== undefined && token !== startToken;
+  };
+  for (const [signal, waitMs] of [["SIGTERM", DAEMON_STOP_WAIT_MS], ["SIGKILL", 5_000]] as const) {
+    if (gone()) return undefined;
+    if (!isChild()) break; // unreadable now: nothing to signal on
+    try { process.kill(pid, signal); } catch { /* confirmed below */ }
+    for (const deadline = Date.now() + waitMs; !gone() && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 50));
+  }
+  return gone() ? undefined : `child PID ${pid} is not confirmed to have exited`;
+}
+
+/** Reserve an ephemeral free port on 127.0.0.1 (closed immediately; best-effort). */
+export function findFreePort(): Promise<number> {
+  return new Promise((res, rej) => {
+    const srv = net.createServer();
+    srv.once("error", rej);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => (port ? res(port) : rej(new Error("could not reserve a free port"))));
+    });
+  });
+}
+
+/** Invoke `node <rigBin> <args...>` with the given env. Never rejects — returns the exit code. */
+export function runRig(
+  args: string[],
+  env: Record<string, string | undefined>,
+  rigBin: string,
+  timeoutMs = 30_000,
+): Promise<RigResult> {
+  // execFile replaces the environment wholesale — drop undefined values so a
+  // scrubbed (deleted) var never leaks back in as the literal string "undefined".
+  const cleanEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) if (v !== undefined) cleanEnv[k] = v;
+  return new Promise((resolve) => {
+    execFile(
+      "node",
+      [rigBin, ...args],
+      { env: cleanEnv, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const code =
+          err && typeof (err as NodeJS.ErrnoException & { code?: number }).code === "number"
+            ? ((err as unknown as { code: number }).code)
+            : err
+              ? 1
+              : 0;
+        resolve({ stdout: stdout ?? "", stderr: stderr ?? "", code });
+      },
+    );
+  });
+}
+
+/**
+ * Spawn a real forced-local scenario daemon under the hermetic scaffold. The
+ * shipped `rig daemon start` waits for its own /healthz before returning, so a
+ * zero exit means the daemon is accepting requests. Throws (fail-closed) if the
+ * scaffold env still carries a foreign daemon target, or if start fails.
+ *
+ * A failure returns no handle, so the scaffold is released here. After a failed
+ * start that means first stopping what it left running: `rig daemon stop`, then the
+ * reserved child itself (stopReservedChild). If a daemon can't be confirmed gone,
+ * the scaffold is retained: nothing removes it through cleanup() and the error says so.
+ */
+export async function spawnScenarioDaemon(
+  scaffold: HermeticScaffold,
+  opts: SpawnScenarioDaemonOptions,
+): Promise<ScenarioDaemon> {
+  const { rigBin, timeoutMs } = opts;
+  // Release the scaffold and rethrow the failure that got us here, with anything left over noted on it.
+  const abandon = (error: unknown, unconfirmed?: string): never => {
+    let left: string | undefined;
+    let retain = unconfirmed !== undefined;
+    let cause = error;
+    if (unconfirmed) {
+      left = `the daemon is not confirmed stopped (${unconfirmed}). Its records are kept under ${scaffold.root}; ` +
+        "remove that folder once the process is gone";
+    } else {
+      try { scaffold.cleanup(); }
+      catch (cleanupError) {
+        retain = true;
+        cause = cleanupError;
+        left = `scaffold cleanup failed: ${(cleanupError as Error).message}`;
+      }
+    }
+    if (left && error instanceof Error) error.message += `\nAfter the failed start, ${left}.`;
+    // After the note, so the marker in a retained scaffold carries it. A caller that cleans up whenever it got no
+    // handle gets this same failure back, and nothing is removed.
+    if (retain) scaffold.retain(cause);
+    throw error;
+  };
+
+  let port: number;
+  try {
+    // Defense in depth: the scaffold env is already scrubbed, but never spawn
+    // against a foreign target.
+    assertNoForeignDaemon(scaffold.env);
+    // The default seam is this checkout's built CLI. `npm test` and `npm run build -w packages/daemon`
+    // build only the daemon, so name the missing build instead of surfacing a Node MODULE_NOT_FOUND.
+    if (!existsSync(rigBin)) {
+      throw new Error(
+        `scenario-local daemon cannot start: the rig CLI is not built at ${rigBin}. ` +
+          "Run `npm run build` at the repository root first (it builds every workspace).",
+      );
+    }
+    port = opts.port ?? (await findFreePort());
+  } catch (error) {
+    return abandon(error); // nothing was started
+  }
+  const db = join(scaffold.stateDir, "scenario.db");
+
+  // The single start path — reused by initial spawn AND by restart, so a restart
+  // re-spawns through EXACTLY the same forced-local/scratch/fail-closed guarantees.
+  // `rig daemon start` waits for its daemon's readiness for up to its own budget (DAEMON_START_COMMAND_TIMEOUT_MS, as the
+  // TUI's start uses). Cutting it off at the per-invocation timeout reported a slow but healthy start as a failure, and
+  // left its daemon child running.
+  const startProc = async () => {
+    const start = await runRig(
+      ["daemon", "start", "--port", String(port), "--db", db, "--no-kernel"],
+      scaffold.env,
+      rigBin,
+      DAEMON_START_COMMAND_TIMEOUT_MS,
+    );
+    if (start.code !== 0) {
+      throw new Error(
+        `scenario-local daemon failed to start (exit ${start.code}) on port ${port}: ${start.stderr || start.stdout}`,
+      );
+    }
+  };
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const killProc = async () => {
+    // `rig daemon stop` reads daemon.json under the scratch OPENRIG_HOME and
+    // SIGTERMs the daemon. Best-effort (already-down is fine). Addressed to this
+    // daemon's own URL: once a stop has removed daemon.json, the scrubbed env
+    // would otherwise check the configured default, 127.0.0.1:7433, which can be
+    // the machine's own daemon (#3631).
+    await runRig(["daemon", "stop"], { ...scaffold.env, OPENRIG_URL: baseUrl }, rigBin, timeoutMs).catch(() => {});
+  };
+
+  try {
+    await startProc();
+  } catch (error) {
+    // A pending start exits nonzero and leaves its child running, recorded in daemon-start.lock. The CLI removes that
+    // record, or daemon.json, only once it has seen the process gone.
+    await killProc();
+    const recorded = (name: string) => existsSync(join(scaffold.openrigHome, name));
+    let unconfirmed: string | undefined;
+    if (recorded("daemon.json")) unconfirmed = "daemon.json still records it";
+    else if (recorded("daemon-start.lock")) {
+      unconfirmed = await stopReservedChild(scaffold).catch((cause: Error) => `its identity couldn't be read: ${cause.message}`);
+    }
+    return abandon(error, unconfirmed);
+  }
+
+  const readEnv: Record<string, string | undefined> = { ...scaffold.env, OPENRIG_URL: baseUrl };
+
+  return {
+    port,
+    baseUrl,
+    readEnv,
+    sigterm: killProc,
+    restart: async () => {
+      await killProc();
+      await startProc();
+    },
+    stop: async () => {
+      await killProc();
+      scaffold.cleanup();
+    },
+  };
+}

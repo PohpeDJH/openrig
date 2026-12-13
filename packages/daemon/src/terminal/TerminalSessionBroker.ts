@@ -1,0 +1,899 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import type { TmuxResult, TmuxCursorPosition, SessionProbe } from "../adapters/tmux.js";
+import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin } from "./window-pin.js";
+
+// OPR.0.4.0.38 - real-terminal session broker.
+//
+// The product invariant from the founder is: NO LIVE TERMINAL LIES. A live
+// terminal surface must show the true session state and report honestly when a
+// session dies - never a silently stale "live" pane.
+//
+// Before this slice, every WebSocket connection opened its OWN tmux pipe-pane
+// for the same session (the per-connection bug): a second viewer of one seat
+// fought the first for output. The broker fixes that: ONE tmux pipe per
+// session, MANY subscribers, output fanned out to all, each subscriber seeded
+// with a cursor-safe snapshot of the current screen on attach, optional fixed geometry,
+// honest session-death reporting to ALL subscribers,
+// and full cleanup when the last subscriber leaves.
+
+const PIPE_PANE_POLL_MS = 50;
+const MAX_OUTPUT_BUFFER = 64 * 1024;
+const DEFAULT_LIVENESS_MS = 2000;
+
+/**
+ * Bounded size of the broker-owned recent-output history ring (AC-5 / FR-4).
+ * Mirrors the 64KB per-read tail sizing: a session-level window of recent
+ * output, replayed to late subscribers so they share the scrollback the
+ * earlier subscribers have - NOT per-xterm local. Bounded so a long-lived
+ * session never accumulates unbounded memory.
+ */
+const MAX_HISTORY_BYTES = 64 * 1024;
+
+/**
+ * Browser rendering grid and explicit fixed-geometry opt-in size. The default broker does not resize the
+ * agent PTY; native clients control it. Keep these browser grid values in sync with LIVE_TERMINAL_COLS/ROWS
+ * in packages/ui/src/terminal/terminal-geometry.ts. This does not make the browser a native sizing client.
+ */
+export const CANONICAL_COLS = 90;
+export const CANONICAL_ROWS = 27;
+
+/** A connected viewer of one broker. The route adapts a WebSocket to this. */
+export interface TerminalSubscriber {
+  send(data: string): void;
+  close(code: number, reason: string): void;
+  /** Present only for a viewer that asked for the pane's size: told the columns and rows when it joins and whenever
+   *  they change. It is told, never asked (FR-7). */
+  geometry?(cols: number, rows: number): void;
+}
+
+/**
+ * The subset of TmuxAdapter the broker drives. Declared structurally so the
+ * broker is unit-testable with a plain mock; the real TmuxAdapter satisfies it.
+ */
+export interface BrokerTmux {
+  humanInput?<T>(name: string, fn: () => Promise<T>): Promise<T>;
+  hasSession(name: string): Promise<boolean>;
+  /** Whether a pane (`%N`) or window (`@N`) still exists, classified as probeSession classifies a session. With `server`,
+   *  only that server can answer `absent`. */
+  probeTarget?(target: string, server?: { pid: string; start: string }): Promise<SessionProbe>;
+  /** The panes of the session's current window, so the broker can name the pane its pipe runs on. When it's offered and
+   *  names no active pane, a later stop can't be verified. Without it (other embedders), the pipe is targeted by session. */
+  listPanes?(target: string): Promise<Array<{ id: string; active: boolean }>>;
+  /** The tmux server a pane is on (pid and start time). A replaced server reuses pane ids for other sessions' panes, so
+   *  the pipe's stop is held to this server. Missing or null: the pane counts as unnamed. */
+  paneTerminal?(pane: string): Promise<{ server: { pid: string; start: string } } | null>;
+  setWindowOption(name: string, option: string, value: string): Promise<TmuxResult>;
+  /** The window's own value (null: none set, so it inherits; undefined: unreadable). */
+  getWindowLocalOption?(name: string, option: string): Promise<string | null | undefined>;
+  /** The window a session name (its current window) or `@N` names: its immutable id and one of its user options ("" when
+   *  unset); null: unreadable. */
+  readWindow?(target: string, userOption: string): Promise<{ id: string; userOption: string } | null>;
+  restoreWindowOption?(name: string, option: string, value: string | null): Promise<TmuxResult>;
+  resizeWindow(name: string, cols: number, rows: number): Promise<TmuxResult>;
+  startPipePane(name: string, outputPath: string): Promise<TmuxResult>;
+  /** With `server`, tmux stops the pipe only while that server holds the pane, in one command. */
+  stopPipePane(name: string, server?: { pid: string; start: string }): Promise<TmuxResult>;
+  sendKeys(name: string, keys: string[]): Promise<TmuxResult>;
+  sendText(name: string, text: string): Promise<TmuxResult>;
+  capturePaneScreen(name: string, opts?: { escapeSequences?: boolean }): Promise<string | null>;
+  getPaneCursorPosition(name: string): Promise<TmuxCursorPosition | null>;
+  /** Capture the last `lines` lines INCLUDING scrollback history (tmux
+   *  capture-pane -S -lines). Used for the per-subscriber scroll-back window. */
+  capturePaneContent(name: string, lines: number, opts?: { escapeSequences?: boolean }): Promise<string | null>;
+}
+
+export interface BrokerOptions {
+  /** Explicit web fixed-geometry opt-in. Default false; native clients otherwise own the PTY size. */
+  fixedGeometry?: boolean | (() => boolean);
+  /** File-tail poll interval (ms). Default 50. */
+  pollMs?: number;
+  /** Session-liveness probe interval (ms). Default 2000. */
+  livenessMs?: number;
+  /** Canonical pane width. Default CANONICAL_COLS (90). */
+  cols?: number;
+  /** Canonical pane height. Default CANONICAL_ROWS (27). */
+  rows?: number;
+  /** Bounded size of the recent-output history ring in bytes. Default 64KB. */
+  maxHistoryBytes?: number;
+  /** Called when the broker has no remaining subscribers (or open failed). */
+  onEmpty?: (sessionName: string) => void;
+  /** Report an owned resource cleanup failure (or its later verified success) to the daemon registry. */
+  onCleanup?: (resource: string, error: Error | null) => void;
+}
+
+/** Client-driven input. There is deliberately NO resize message (FR-7). */
+export type TerminalInputMessage =
+  | { type: "keys"; keys: string[] }
+  | { type: "text"; text: string };
+
+/** ANSI 1-based absolute cursor move (terminal coords are 1-based; tmux is 0-based). */
+export function cursorPositionEscape(x: number, y: number): string {
+  return `\x1b[${y + 1};${x + 1}H`;
+}
+
+/**
+ * Build the cursor-safe seed escape sequence for a captured screen. Each row is
+ * painted with an ABSOLUTE cursor move so the client renders the screen at the
+ * exact same rows tmux has it - never a relative append that drifts as content
+ * scrolls. Normalizes CRLF, drops one trailing print newline, and (when a pane
+ * height is known and the capture is taller) keeps only the last `height` rows.
+ * SGR carries across captured rows. Replay skipped rows' SGR, and reset only at the paint boundaries.
+ */
+export function screenSnapshotEscape(
+  snapshot: string,
+  cursor: { x: number; y: number; height?: number } | null,
+  priorRows = "",
+): string {
+  const normalized = snapshot.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const withoutTrailingPrintNewline = normalized.endsWith("\n")
+    ? normalized.slice(0, -1)
+    : normalized;
+  const rows = withoutTrailingPrintNewline.split("\n");
+  const firstRow = cursor?.height ? Math.max(0, rows.length - cursor.height) : 0;
+  const priorStyle = `${priorRows}\n${rows.slice(0, firstRow).join("\n")}`.match(/\x1b\[[0-9;:]*m/g)?.join("") ?? "";
+  const paintedRows = rows.slice(firstRow)
+    .map((row, index) => `\x1b[${index + 1};1H${row}`)
+    .join("");
+
+  return `\x1b[0m\x1b[2J${priorStyle}${paintedRows}\x1b[0m${cursor ? cursorPositionEscape(cursor.x, cursor.y) : "\x1b[H"}`;
+}
+
+/**
+ * Raw pipe output from a full-screen TUI is a repaint stream, not durable
+ * scrollback. Replaying cursor-addressed history into a fresh xterm before the
+ * current snapshot causes stale prompt/status rows to appear above or under the
+ * real screen. Preserve the AC-5 shared-history behavior for plain line output
+ * (and simple SGR color), but skip history that contains cursor movement,
+ * erase, alternate-screen, OSC, or carriage-return repaint semantics.
+ */
+export function isSafeHistoryReplay(data: string): boolean {
+  if (!data) return false;
+  if (/\r(?!\n)/.test(data)) return false;
+
+  const escapePattern = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[\(\)][ -~]|[@-Z\\-_])/g;
+  let match: RegExpExecArray | null;
+  while ((match = escapePattern.exec(data)) !== null) {
+    const sequence = match[0];
+    const final = sequence.at(-1);
+    if (final !== "m") return false;
+  }
+  return true;
+}
+
+/**
+ * One broker per live tmux session. Owns a single pipe-pane and fans its output
+ * out to every attached subscriber.
+ */
+export class TerminalSessionBroker {
+  readonly sessionName: string;
+  private readonly tmux: BrokerTmux;
+  private readonly pollMs: number;
+  private readonly livenessMs: number;
+  private readonly cols: number;
+  private readonly rows: number;
+  private readonly maxHistoryBytes: number;
+  private readonly onEmpty?: (sessionName: string) => void;
+
+  private readonly subscribers = new Set<TerminalSubscriber>();
+  // Attaches that have started and not finished (awaiting the open or the seed). Each counts as a viewer for the
+  // last-viewer teardown, so a viewer leaving while another is still attaching doesn't tear the broker down under it.
+  private attaching = 0;
+  // OPR.0.4.0.39: per-subscriber scroll-back offset (lines above the live bottom).
+  // 0/absent = live. A scrolled subscriber is PAINTED a tmux history window and is
+  // SKIPPED by the live fanout (so live output doesn't yank it back); read-only on
+  // the pane (capture-pane), so every viewer scrolls independently and nobody else's
+  // live view is disturbed (multi-subscriber-safe scrollback - vs pane-global copy-mode).
+  private readonly scrollOffsets = new Map<TerminalSubscriber, number>();
+  // The pane size each opted-in subscriber was last told ("<cols>x<rows>"), so a size is sent only when it changes.
+  private readonly sentGeometry = new Map<TerminalSubscriber, string>();
+  private geometryReadInFlight = false;
+  // Broker-owned recent-output ring (AC-5): raw fanned-out bytes, bounded,
+  // replayed to late subscribers so their scrollback matches the earlier ones.
+  private history: string[] = [];
+  private historyBytes = 0;
+  private outputPath: string | null = null;
+  private pipeActive = false;
+  // The pane the pipe runs on (`%N`), read when it starts. The pipe is stopped there, and proved gone there: the pane can
+  // outlive this session when its window is linked into another one. Null when it couldn't be read.
+  private pipePane: string | null = null;
+  // The tmux server the pane was named on, set exactly when pipePane is.
+  private pipeServer: { pid: string; start: string } | null = null;
+  // True when the pane read was available and failed to name one. The pipe then starts on the session's active pane,
+  // which can change before it's stopped, so a stop by session can't show the pipe's own pane stopped.
+  private pipePaneUnknown = false;
+  private tailInterval: ReturnType<typeof setInterval> | null = null;
+  private livenessInterval: ReturnType<typeof setInterval> | null = null;
+  private lastSize = 0;
+  private outputDecoder = new StringDecoder("utf8");
+  private inputQueue: Promise<void> = Promise.resolve();
+  // Singleflight the pipe-open as a shared promise so EVERY concurrent attach
+  // awaits the SAME open result before it seeds/adds (a bare boolean would let a
+  // later attach add itself before the open result is known, then never be
+  // closed if the open fails). Null until the first attach starts the open.
+  private openPromise: Promise<{ ok: true } | { ok: false; code: number; reason: string }> | null = null;
+  private tailStarted = false;
+  private torndown = false;
+  private teardownPromise: Promise<void> | null = null;
+  private readonly onCleanup?: BrokerOptions["onCleanup"];
+  // The honest close reason a subscriber should get if it resumes (after an
+  // async open/seed) to find the broker already torn down. Set on every
+  // teardown path so a late/racing attach never goes silently live.
+  private lastClose: { code: number; reason: string } | null = null;
+  // The window this broker pinned, by its immutable id, and listed itself as a holder of. When the last live holder lets
+  // go, the window gets back its own `window-size`, so native clients (Herdr, attach) size it again. Null: nothing held.
+  private pinnedWindow: string | null = null;
+  private readonly fixedGeometry: boolean;
+  private readonly holder = newPinHolder();
+
+  constructor(sessionName: string, tmux: BrokerTmux, opts: BrokerOptions = {}) {
+    this.sessionName = sessionName;
+    this.tmux = tmux;
+    this.pollMs = opts.pollMs ?? PIPE_PANE_POLL_MS;
+    this.livenessMs = opts.livenessMs ?? DEFAULT_LIVENESS_MS;
+    this.cols = opts.cols ?? CANONICAL_COLS;
+    this.rows = opts.rows ?? CANONICAL_ROWS;
+    this.fixedGeometry = typeof opts.fixedGeometry === "function" ? opts.fixedGeometry() : opts.fixedGeometry === true;
+    this.maxHistoryBytes = opts.maxHistoryBytes ?? MAX_HISTORY_BYTES;
+    this.onEmpty = opts.onEmpty;
+    this.onCleanup = opts.onCleanup;
+  }
+
+  get subscriberCount(): number {
+    return this.subscribers.size;
+  }
+
+  /** Current size of the broker-owned history ring in bytes (bounded). */
+  get historyByteLength(): number {
+    return this.historyBytes;
+  }
+
+  /** The session-scoped pipe output file (one per session). Null until open. */
+  get pipeOutputPath(): string | null {
+    return this.outputPath;
+  }
+
+  get isTorndown(): boolean {
+    return this.torndown;
+  }
+
+  get teardownComplete(): Promise<void> {
+    return this.teardownPromise ?? Promise.resolve();
+  }
+
+  /**
+   * Attach a subscriber. The FIRST subscriber stands up the single pipe-pane
+   * (fixed geometry, one outputPath, tail + liveness). Every subscriber - first
+   * or later - is seeded with the current screen BEFORE it joins the fanout, so
+   * it sees coherent state immediately and does not depend on a resize message.
+   * While it's in flight it counts as a viewer: the last other viewer leaving
+   * then leaves the broker up for it, and the last of the two to finish tears down.
+   */
+  async attach(sub: TerminalSubscriber): Promise<void> {
+    if (this.torndown) {
+      this.closeTorndown(sub);
+      return;
+    }
+    this.attaching += 1;
+    try {
+      await this.attachInFlight(sub);
+    } finally {
+      this.attaching -= 1;
+      if (this.subscribers.size === 0 && this.attaching === 0) void this.teardown();
+    }
+  }
+
+  private async attachInFlight(sub: TerminalSubscriber): Promise<void> {
+    // Start the single pipe-open exactly once; every concurrent attach awaits
+    // the SAME result before it seeds/adds.
+    if (!this.openPromise) {
+      this.openPromise = this.openPipe();
+    }
+    const open = await this.openPromise;
+
+    // The broker may have been torn down while we awaited - a co-waiter's open
+    // failed, or the session died. Close this subscriber HONESTLY; never leave a
+    // live-looking subscriber on a dead broker (the no-live-terminal-lies rule).
+    if (this.torndown) {
+      this.closeTorndown(sub);
+      return;
+    }
+
+    if (!open.ok) {
+      // Open failed: remember the reason and tear down ONCE, then close THIS
+      // subscriber. Every co-waiter takes a torndown branch and closes with the
+      // same remembered reason - none is left live.
+      this.lastClose = { code: open.code, reason: open.reason };
+      this.torndown = true;
+      this.teardownResources();
+      this.teardownPromise = (async () => {
+        await this.restoreWindowSize();
+        this.onEmpty?.(this.sessionName);
+      })();
+      await this.teardownPromise;
+      sub.close(open.code, open.reason);
+      return;
+    }
+
+    // Open succeeded: seed this subscriber (ring replay + current screen) BEFORE
+    // it joins the fanout.
+    await this.seed(sub);
+    // RECHECK after the async seed: liveness/dispose may have torn the broker
+    // down while the capture was pending. Never add a subscriber to a dead
+    // broker - close it honestly with the remembered teardown reason.
+    if (this.torndown) {
+      this.closeTorndown(sub);
+      return;
+    }
+    this.subscribers.add(sub);
+    if (!this.tailStarted) {
+      this.tailStarted = true;
+      this.startTail();
+      this.startLiveness();
+    }
+  }
+
+  /** Close a subscriber that resumed after teardown, with the remembered reason. */
+  private closeTorndown(sub: TerminalSubscriber): void {
+    this.sentGeometry.delete(sub);
+    const c = this.lastClose ?? { code: 1011, reason: "terminal broker unavailable" };
+    try {
+      sub.close(c.code, c.reason);
+    } catch {
+      // already-closed subscriber is fine
+    }
+  }
+
+  /** Forward client input to tmux, serialized so rapid input keeps order (FR-3). */
+  async input(msg: TerminalInputMessage): Promise<void> {
+    if (this.torndown) return;
+    await this.enqueueInput(async () => {
+      // A caller may have queued this write while an earlier input was in
+      // flight. Drop it if the last subscriber detached before its turn;
+      // otherwise stale terminal input would reach the seat after teardown.
+      if (this.torndown) return;
+      const write = async () => {
+        const result = msg.type === "keys"
+          ? await this.tmux.sendKeys(this.sessionName, msg.keys)
+          : await this.tmux.sendText(this.sessionName, msg.text);
+        if (!result.ok) throw Object.assign(new Error(result.message ?? "Terminal input was not sent."), { code: result.code });
+      };
+      if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
+      else await write();
+    });
+  }
+
+  /**
+   * OPR.0.4.0.39: per-subscriber scroll-back. `offset` = lines above the live
+   * bottom (0 = live). Reads tmux scrollback via capture-pane (READ-ONLY on the
+   * pane, so it never disturbs the live view of OTHER subscribers) and paints the
+   * windowed history to THIS subscriber. At offset 0 it repaints the current screen
+   * and the subscriber rejoins the live fanout.
+   */
+  async scroll(sub: TerminalSubscriber, offset: number): Promise<void> {
+    if (this.torndown || !this.subscribers.has(sub)) return;
+    const clamped = Math.max(0, Math.floor(offset));
+    if (clamped === 0) {
+      // Keep the subscriber out of live fanout until the screen repaint is complete.
+      // Otherwise new pipe bytes can arrive before the snapshot and be overwritten.
+      this.scrollOffsets.set(sub, 1);
+      try {
+        await this.repaintScreen(sub);
+      } finally {
+        this.scrollOffsets.delete(sub);
+      }
+      return;
+    }
+    this.scrollOffsets.set(sub, clamped);
+    // tmux `capture-pane -p -S -(offset+rows)` returns a buffer that ENDS at the live
+    // bottom (verified against real tmux: `-S -N` returns ~N history lines above the
+    // visible screen PLUS the screen, ending at the bottom row). To show a window
+    // `offset` lines ABOVE the live bottom, the slice must be BOTTOM-anchored: drop
+    // the last `offset` lines (toward live) and take the `rows` above them. Slicing
+    // the TOP `rows` would jump a whole extra screen up on the first wheel notch.
+    let content: string | null = null;
+    try {
+      content = await this.tmux.capturePaneContent(this.sessionName, clamped + this.rows, { escapeSequences: true });
+    } catch {
+      content = null;
+    }
+    if (content === null) return;
+    const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    // Drop a single trailing empty line (capture-pane's trailing newline) so the last
+    // element is the true live-bottom row and the offset stays honest.
+    if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    const bottom = lines.length - clamped; // exclusive end: the window sits `offset` up
+    const firstRow = Math.max(0, bottom - this.rows);
+    const window = lines.slice(firstRow, firstRow + this.rows);
+    try {
+      sub.send(screenSnapshotEscape(window.join("\n"), null, lines.slice(0, firstRow).join("\n")));
+    } catch { /* dead subscriber */ }
+  }
+
+  /** Repaint the current visible screen to ONE subscriber (scroll-back to live). */
+  private async repaintScreen(sub: TerminalSubscriber): Promise<void> {
+    let snapshot: string | null = null;
+    let cursor: TmuxCursorPosition | null = null;
+    try { snapshot = await this.tmux.capturePaneScreen(this.sessionName, { escapeSequences: true }); } catch { snapshot = null; }
+    try { cursor = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { cursor = null; }
+    // A viewer that left during these reads gets nothing: telling it the size would record it again after detach.
+    if (!this.subscribers.has(sub)) return;
+    this.sendGeometry(sub, cursor);
+    if (snapshot !== null) {
+      try { sub.send(screenSnapshotEscape(snapshot, cursor)); } catch { /* dead */ }
+    }
+  }
+
+  /**
+   * Detach a subscriber. The broker SURVIVES while other subscribers remain
+   * (FR-6); the LAST detach tears the pipe down and deletes the temp file,
+   * unless an attach is still in flight, which then tears down if it ends empty.
+   */
+  detach(sub: TerminalSubscriber): void {
+    if (!this.subscribers.delete(sub)) return;
+    this.scrollOffsets.delete(sub);
+    this.sentGeometry.delete(sub);
+    if (this.subscribers.size === 0 && this.attaching === 0) {
+      void this.teardown();
+    }
+  }
+
+  /** Force teardown (used by the registry/route on shutdown and by tests). Resolves once the sizing is given back. */
+  async dispose(): Promise<void> {
+    if (this.torndown) return this.teardownPromise ?? Promise.resolve();
+    this.lastClose = { code: 1011, reason: "terminal broker unavailable" };
+    this.torndown = true;
+    this.subscribers.clear();
+    this.scrollOffsets.clear();
+    this.teardownResources();
+    this.teardownPromise = (async () => {
+      if (this.pipeActive) {
+        this.pipeActive = false;
+        await this.stopPipe("shutdown dispose");
+      }
+      // An open still in flight finishes its pin first, so the release below sees it. Then, before onEmpty as in
+      // teardown, the release: a broker created next reads the given-back value, not this one's pin.
+      await this.openPromise?.catch(() => {});
+      await this.restoreWindowSize();
+      this.onEmpty?.(this.sessionName);
+    })();
+    return this.teardownPromise;
+  }
+
+  private async openPipe(): Promise<{ ok: true } | { ok: false; code: number; reason: string }> {
+    // Close codes mirror the pre-broker route so the UI keeps its semantics:
+    // 1008 (policy) = the session genuinely does not exist; 1011 (server error)
+    // = the pipe/temp-file machinery failed. Both are honest; neither is a lie.
+    const alive = await this.tmux.hasSession(this.sessionName);
+    if (!alive) return { ok: false, code: 1008, reason: `session not found: ${this.sessionName}` };
+
+    // Fixed web geometry is explicit opt-in. Record each holder on the immutable window id;
+    // the last release unsets the temporary override so native clients size it again.
+    // Unknown sizing is observed without making an untracked manual pin.
+    if (this.fixedGeometry) {
+      const window = (await this.tmux.readWindow?.(this.sessionName, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.id ?? null;
+      const pinned = await (window ? withWindowPin(window, () => this.pinWindow(window)) : this.pinWindow(null));
+      if (!pinned || this.torndown) return { ok: false, code: 1011, reason: "terminal broker unavailable" };
+    }
+    // The pane `pipe-pane -t <session>` reaches is the session's current window's active pane: name it, so the pipe is
+    // started, stopped and proved gone on that pane. Unreadable leaves the session as the target, as before.
+    const active = (await this.tmux.listPanes?.(this.sessionName).catch(() => []))?.find((p) => p.active)?.id ?? null;
+    // A replaced tmux server reuses pane ids, where one can name another session's pane. So the pane is kept with the
+    // server it was named on, and the stop acts on it only while that server holds it. A pane whose server can't be read
+    // counts as unnamed.
+    const server = active ? (await this.tmux.paneTerminal?.(active).catch(() => null))?.server ?? null : null;
+    const pane = server ? active : null;
+    // Disposed (a daemon shutdown) while the session check or the pane read above was in flight: its teardown ran before
+    // any output file existed, so create none now. From here on the file is recorded before the pipe starts, and teardown
+    // removes it.
+    if (this.torndown) return { ok: false, code: 1011, reason: "terminal broker unavailable" };
+
+    const outputPath = path.join(
+      os.tmpdir(),
+      `openrig-term-${this.sessionName.replace(/[^a-zA-Z0-9@-]/g, "_")}-${Date.now()}.log`,
+    );
+    try {
+      fs.writeFileSync(outputPath, "", "utf-8");
+    } catch (err) {
+      return { ok: false, code: 1011, reason: `pipe output file failed: ${String(err)}` };
+    }
+    this.outputPath = outputPath;
+    this.pipePane = pane;
+    this.pipeServer = server;
+    this.pipePaneUnknown = pane === null && this.tmux.listPanes !== undefined;
+
+    const pipe = await this.tmux.startPipePane(pane ?? this.sessionName, outputPath);
+    if (!pipe.ok) {
+      return { ok: false, code: 1011, reason: `pipe-pane failed: ${pipe.message}` };
+    }
+    if (this.torndown) {
+      // Disposed (a daemon shutdown) while the pipe was starting: teardown already ran without it, so stop it and remove
+      // the file it recreated here. dispose() waits for this open, so no pipe outlives the broker.
+      await this.stopPipe("in-flight open");
+      this.removeOutput(outputPath);
+      return { ok: false, code: 1011, reason: "terminal broker unavailable" };
+    }
+    this.pipeActive = true;
+
+    // Nudge a redraw so the freshly attached pipe captures current pane content
+    // (parity with the prior single-connection behavior; FR-9 no regression).
+    await this.tmux.sendKeys(this.sessionName, ["", ""]).catch(() => {});
+    return { ok: true };
+  }
+
+  /** Read the window's sizing, record this broker as a holder, then pin the window (FR-7). False: disposed first. */
+  private async pinWindow(window: string | null): Promise<boolean> {
+    const sizing = window ? await readPinSizing(this.tmux, window) : null;
+    if (this.torndown) return false; // disposed: pin nothing
+    if (!sizing) return true; // Unknown geometry: observe normally rather than leave an untracked manual pin.
+    // A person's fixed window is not an OpenRig pin to take over or unset.
+    if (sizing.live === "manual" && !(await this.tmux.readWindow?.(sizing.window, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption.trim()) return true;
+    this.pinnedWindow = sizing.window;
+    if (!(await recordPin(this.tmux, sizing, this.holder))) { this.pinnedWindow = null; return true; }
+    const target = sizing.window;
+    await this.tmux.setWindowOption(target, "window-size", "manual").catch(() => {});
+    await this.tmux.resizeWindow(target, this.cols, this.rows).catch(() => {});
+    return true;
+  }
+
+  private async seed(sub: TerminalSubscriber): Promise<void> {
+    // A viewer that asked for the pane's size is told it before any output, so it sizes its grid before it paints.
+    if (sub.geometry) {
+      let size: TmuxCursorPosition | null = null;
+      try { size = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { size = null; }
+      this.sendGeometry(sub, size);
+    }
+    // AC-5: replay the broker-owned recent-output ring FIRST so the late
+    // subscriber's xterm builds the same scrollback the earlier subscribers
+    // have for plain terminal streams. Cursor-addressed TUI repaint history is
+    // not scrollback; replaying it corrupts late subscribers, so those sessions
+    // seed from the current visible-screen snapshot only.
+    if (this.historyBytes > 0) {
+      const history = this.history.join("");
+      if (isSafeHistoryReplay(history)) {
+        try { sub.send(history); } catch { /* dead subscriber */ }
+      }
+    }
+    // Best-effort: a failed capture (or an adapter without the seed methods)
+    // must never break the attach - the tail still streams live output.
+    let snapshot: string | null = null;
+    let cursor: TmuxCursorPosition | null = null;
+    try {
+      snapshot = await this.tmux.capturePaneScreen(this.sessionName, { escapeSequences: true });
+    } catch {
+      snapshot = null;
+    }
+    try {
+      cursor = await this.tmux.getPaneCursorPosition(this.sessionName);
+    } catch {
+      cursor = null;
+    }
+    this.sendGeometry(sub, cursor);
+    if (snapshot != null) {
+      try {
+        sub.send(screenSnapshotEscape(snapshot, cursor));
+      } catch {
+        // a dead subscriber is harmless here; the route handles its own close
+      }
+    }
+  }
+
+  private startTail(): void {
+    if (this.tailInterval) return;
+    this.tailInterval = setInterval(() => {
+      const p = this.outputPath;
+      if (!p) return;
+      try {
+        const stat = fs.statSync(p);
+        if (stat.size > this.lastSize) {
+          const fd = fs.openSync(p, "r");
+          const buf = Buffer.alloc(Math.min(stat.size - this.lastSize, MAX_OUTPUT_BUFFER));
+          fs.readSync(fd, buf, 0, buf.length, this.lastSize);
+          fs.closeSync(fd);
+          this.lastSize += buf.length;
+          // A pipe write or the read bound can split a multibyte character.
+          // Retain its pending bytes until the next poll before broadcasting.
+          const output = this.outputDecoder.write(buf);
+          if (output) this.fanout(output);
+        }
+      } catch {
+        // transient stat/read failures are tolerated; liveness owns death
+      }
+    }, this.pollMs);
+  }
+
+  private fanout(data: string): void {
+    // Feed the broker-owned ring from the SAME single tail that fans out, so
+    // late subscribers can replay the recent window before going live (AC-5).
+    this.appendHistory(data);
+    // One subscriber whose send throws must not break delivery to the others,
+    // and it should be detached cleanly (a throwing send means a dead socket).
+    let dead: TerminalSubscriber[] | null = null;
+    for (const sub of this.subscribers) {
+      // OPR.0.4.0.39: a subscriber scrolled back into history is viewing a static
+      // tmux capture window; skip the live fanout so output does not overwrite it.
+      // It rejoins live when it scrolls back to the bottom (offset 0).
+      if ((this.scrollOffsets.get(sub) ?? 0) > 0) continue;
+      try {
+        sub.send(data);
+      } catch {
+        (dead ??= []).push(sub);
+      }
+    }
+    // Detach AFTER the loop so we never mutate the set mid-iteration.
+    if (dead) {
+      for (const sub of dead) this.detach(sub);
+    }
+  }
+
+  /** Append to the bounded ring, dropping oldest chunks past the byte cap. */
+  private appendHistory(data: string): void {
+    if (!data) return;
+    this.history.push(data);
+    this.historyBytes += Buffer.byteLength(data, "utf-8");
+    // Keep at least the most recent chunk so a single large burst is never
+    // fully discarded; otherwise drop oldest until within the cap.
+    while (this.historyBytes > this.maxHistoryBytes && this.history.length > 1) {
+      const dropped = this.history.shift()!;
+      this.historyBytes -= Buffer.byteLength(dropped, "utf-8");
+    }
+  }
+
+  private startLiveness(): void {
+    if (this.livenessInterval) return;
+    this.livenessInterval = setInterval(() => {
+      this.tmux
+        .hasSession(this.sessionName)
+        .then((alive) => {
+          if (!alive) void this.handleSessionDeath();
+          else void this.refreshGeometry();
+        })
+        .catch(() => {
+          void this.handleSessionDeath();
+        });
+    }, this.livenessMs);
+  }
+
+  /** On the liveness tick: read the pane's size once and tell each opted-in subscriber whose size changed. */
+  private async refreshGeometry(): Promise<void> {
+    if (this.geometryReadInFlight || ![...this.subscribers].some((sub) => sub.geometry)) return;
+    this.geometryReadInFlight = true;
+    let size: TmuxCursorPosition | null = null;
+    try { size = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { size = null; } finally { this.geometryReadInFlight = false; }
+    if (this.torndown) return;
+    for (const sub of this.subscribers) this.sendGeometry(sub, size);
+  }
+
+  /** Tell one opted-in subscriber the pane's size when it differs from what it was last told. An unreadable size sends
+   *  nothing, and the viewer keeps working without it. */
+  private sendGeometry(sub: TerminalSubscriber, size: TmuxCursorPosition | null): void {
+    if (!sub.geometry || !size) return;
+    const key = `${size.width}x${size.height}`;
+    if (this.sentGeometry.get(sub) === key) return;
+    this.sentGeometry.set(sub, key);
+    try { sub.geometry(size.width, size.height); } catch { /* dead subscriber */ }
+  }
+
+  /** FR-5: a dead session closes ALL subscribers honestly - never silent stale-live. */
+  private async handleSessionDeath(): Promise<void> {
+    if (this.torndown) return this.teardownPromise ?? Promise.resolve();
+    this.lastClose = { code: 1001, reason: "tmux session terminated" };
+    this.torndown = true;
+    const subs = [...this.subscribers];
+    this.subscribers.clear();
+    this.teardownResources();
+    for (const sub of subs) {
+      try {
+        sub.close(1001, "tmux session terminated");
+      } catch {
+        // already-closed subscriber is fine
+      }
+    }
+    this.teardownPromise = (async () => {
+      if (this.pipeActive) {
+        this.pipeActive = false;
+        await this.stopPipe("session death");
+      }
+      // A probe that couldn't reach tmux isn't proof the window is gone, so give the sizing back anyway. It acts only on a
+      // window that still lists this broker, so a gone window or one on a restarted tmux server is left alone.
+      await this.restoreWindowSize();
+      this.onEmpty?.(this.sessionName);
+    })();
+    return this.teardownPromise;
+  }
+
+  private async teardown(): Promise<void> {
+    if (this.torndown) return this.teardownPromise ?? Promise.resolve();
+    this.lastClose = { code: 1011, reason: "terminal broker unavailable" };
+    this.torndown = true;
+    this.teardownResources();
+    this.teardownPromise = (async () => {
+      if (this.pipeActive) {
+        this.pipeActive = false;
+        await this.stopPipe("viewer detach");
+      }
+      // Before onEmpty: a later broker for this window then reads the restored value, not this one's pin.
+      await this.restoreWindowSize();
+      this.onEmpty?.(this.sessionName);
+    })();
+    return this.teardownPromise;
+  }
+
+  /** Let go of the pinned window, once: drop this broker from its holders, and when no live holder is left, give back
+   *  the `window-size` it had before the first pin. */
+  private async restoreWindowSize(): Promise<void> {
+    const window = this.pinnedWindow;
+    this.pinnedWindow = null;
+    if (window) {
+      try {
+        const result = await releasePin(this.tmux, window, this.holder);
+        if (result === "failed") throw new Error("window sizing could not be restored");
+        // releasePin also answers "not-listed" when the pin record couldn't be read, since a window read can't tell a
+        // gone window from an unreadable one. Only the window itself, classified absent, proves this terminal's sizing
+        // went with it: the window can outlive this session when it's linked into another one.
+        if (result === "not-listed" && (await this.tmux.probeTarget?.(window))?.state !== "absent") {
+          throw new Error("its pin record couldn't be read or no longer lists this terminal, so whether its sizing was given back is unknown");
+        }
+        // Given back, or the window proved absent: either clears an earlier failure recorded for it, by any terminal.
+        if (result === "given-back" || result === "not-listed") this.onCleanup?.(`window:${window}`, null);
+      } catch (error) {
+        this.onCleanup?.(`window:${window}`, new Error(`terminal ${this.sessionName}: window ${window} cleanup failed: ${String(error)}`));
+      }
+    }
+  }
+
+  private async stopPipe(context: string): Promise<void> {
+    const pane = this.pipePane;
+    const resource = `pipe:${pane ?? this.sessionName}`;
+    try {
+      // Stop it on the pane it runs on, held to the server that pane was named on: a replaced server's pane with the same
+      // id is left alone, and the stop fails. A failed stop is done only when that pane is classified absent; with no pane
+      // named, nothing can prove the pipe gone, so the failure stays.
+      const target = pane ?? this.sessionName;
+      const result = await (this.pipeServer ? this.tmux.stopPipePane(target, this.pipeServer) : this.tmux.stopPipePane(target));
+      // Another server answered: nothing it says, its pane's absence included, can show this pipe gone.
+      if (!result.ok && result.code === "guard_target_changed") throw new Error(`${result.code}: ${result.message}`);
+      // The pane's absence counts only from the server it was named on.
+      if (!result.ok && !(pane && this.pipeServer && (await this.tmux.probeTarget?.(pane, this.pipeServer))?.state === "absent")) {
+        throw new Error(`${result.code}: ${result.message}`);
+      }
+      // Stopped by session after the pane read failed: the session's active pane may not be the one the pipe started on.
+      if (this.pipePaneUnknown) throw new Error("its pane couldn't be named when the pipe started, so a stop by session can't show the pipe's own pane stopped");
+      this.onCleanup?.(resource, null);
+    } catch (error) {
+      // Ordinary detach remains best-effort; shutdown must remember its unverified cleanup even after eviction.
+      this.onCleanup?.(resource, new Error(`terminal ${this.sessionName}: ${context} pipe stop failed: ${String(error)}`));
+    }
+  }
+
+  private removeOutput(outputPath: string): void {
+    try {
+      fs.unlinkSync(outputPath);
+      this.onCleanup?.(`file:${outputPath}`, null);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") this.onCleanup?.(`file:${outputPath}`, null);
+      else this.onCleanup?.(`file:${outputPath}`, new Error(`terminal ${this.sessionName}: output cleanup failed: ${String(error)}`));
+    }
+  }
+
+  private teardownResources(): void {
+    if (this.tailInterval) {
+      clearInterval(this.tailInterval);
+      this.tailInterval = null;
+    }
+    if (this.livenessInterval) {
+      clearInterval(this.livenessInterval);
+      this.livenessInterval = null;
+    }
+    if (this.outputPath) {
+      this.removeOutput(this.outputPath);
+      this.outputPath = null;
+    }
+    this.lastSize = 0;
+    this.outputDecoder = new StringDecoder("utf8");
+    this.sentGeometry.clear();
+    // Clear the history ring so a torn-down broker leaks no retained output.
+    this.history = [];
+    this.historyBytes = 0;
+  }
+
+  private enqueueInput(op: () => Promise<void>): Promise<void> {
+    const run = this.inputQueue.then(op, op);
+    this.inputQueue = run.catch(() => {});
+    return run;
+  }
+}
+
+/**
+ * Daemon-owned registry of brokers keyed by canonical session name. Create the
+ * broker on the first subscriber for a session; reuse it for later subscribers
+ * (so only one pipe-pane exists per session); evict it when it empties.
+ */
+export class TerminalBrokerRegistry {
+  private readonly brokers = new Map<string, TerminalSessionBroker>();
+  private readonly pendingTeardown = new Map<string, Promise<void>>();
+  private readonly cleanupErrors = new Map<string, Error>();
+
+  constructor(private readonly tmux: BrokerTmux, private readonly opts: BrokerOptions = {}) {}
+
+  get size(): number {
+    return this.brokers.size;
+  }
+
+  get(sessionName: string): TerminalSessionBroker | undefined {
+    const broker = this.brokers.get(sessionName);
+    return broker && !broker.isTorndown ? broker : undefined;
+  }
+
+  private closing: Promise<void> | null = null;
+
+  /** Shutdown: tear down every broker this registry holds, including one still opening its pipe, one already tearing
+   *  down after its last viewer left, and any teardown a replaced broker left pending. No attach starts afterwards; one
+   *  already waiting finds its broker torn down and closes its viewer. Rejects if any cleanup failed. */
+  dispose(): Promise<void> {
+    this.closing ??= Promise.allSettled([
+      ...[...this.brokers.values()].map((broker) => broker.dispose()),
+      ...this.pendingTeardown.values(),
+    ]).then((results) => {
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+      }
+      if (this.cleanupErrors.size) throw this.cleanupErrors.values().next().value;
+    });
+    return this.closing;
+  }
+
+  /** Get-or-create the broker for a session, attach the subscriber, return the broker. */
+  async attach(sessionName: string, sub: TerminalSubscriber): Promise<TerminalSessionBroker> {
+    if (this.closing) throw new Error("the terminal broker registry is shutting down");
+    let broker = this.brokers.get(sessionName);
+    if (!broker || broker.isTorndown) {
+      const priorTeardown = broker?.teardownComplete;
+      broker = new TerminalSessionBroker(sessionName, this.tmux, {
+        ...this.opts,
+        onCleanup: (resource, error) => {
+          if (error) this.cleanupErrors.set(resource, error);
+          else this.cleanupErrors.delete(resource);
+          this.opts.onCleanup?.(resource, error);
+        },
+        onEmpty: (name) => {
+          if (this.brokers.get(name) === broker) {
+            this.brokers.delete(name);
+          }
+          this.opts.onEmpty?.(name);
+        },
+      });
+      this.brokers.set(sessionName, broker);
+      if (priorTeardown) {
+        const pending = this.pendingTeardown.get(sessionName);
+        const p = Promise.allSettled(
+          pending ? [pending, priorTeardown] : [priorTeardown],
+        ).then((results) => {
+          for (const result of results) {
+            if (result.status === "rejected") throw result.reason;
+          }
+        }).finally(() => {
+          if (this.pendingTeardown.get(sessionName) === p) {
+            this.pendingTeardown.delete(sessionName);
+          }
+        });
+        this.pendingTeardown.set(sessionName, p);
+      }
+    }
+    const pending = this.pendingTeardown.get(sessionName);
+    if (pending) {
+      await pending;
+    }
+    try {
+      await broker.attach(sub);
+    } catch (error) {
+      // A rejected open never registers the subscriber, so detach cannot evict
+      // this broker or remove a partially created output file.
+      await broker.dispose();
+      throw error;
+    }
+    return broker;
+  }
+}

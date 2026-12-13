@@ -1,39 +1,19 @@
-name: Windows compilation path comparison
+name: Verify owned text on Windows
 on:
   push:
     branches: [verify/owned-text-4883]
-permissions: {}
+permissions:
+  contents: read
 jobs:
-  compare:
+  validate:
     runs-on: windows-latest
-    timeout-minutes: 6
+    timeout-minutes: 10
     steps:
-      - shell: powershell
-        run: |
-          [Text.Encoding]::Default.CodePage
-          $fso=New-Object -ComObject Scripting.FileSystemObject
-          foreach($parent in @($env:RUNNER_TEMP,"$env:LOCALAPPDATA\Temp")){
-            $unicode=([string][char]0x7528)+[char]0x6237+' '+[char]0x4e34+[char]0x65f6
-            foreach($name in @('plain',"$unicode abc","openrig-$unicode-abc")){
-              $dir=[IO.Directory]::CreateDirectory("$parent\$name\.openrig-private-$([guid]::NewGuid())").FullName
-              $short=$fso.GetFolder($dir).ShortPath
-              Write-Host "long $dir short $short"
-              foreach($path in @($dir,$short)){
-                $env:TEMP=$env:TMP=$path
-                $env:PROBE_LONG=$dir
-                $cmd='
-                  $ErrorActionPreference="Stop"
-                  try{
-                    $out=[IO.Path]::Combine($env:TEMP,"probe$PID.exe")
-                    $cp=New-Object System.CodeDom.Compiler.CompilerParameters
-                    $cp.TempFiles=[System.CodeDom.Compiler.TempFileCollection]::new($env:TEMP,$false)
-                    $cp.OutputAssembly=$out
-                    $cp.GenerateExecutable=$true
-                    Add-Type -TypeDefinition "public class A { public static void Main() {} }" -CompilerParameters $cp
-                    Write-Host "pass $env:TEMP"
-                  }catch{Write-Host "fail $env:TEMP"; Write-Host $_.Exception.ToString()}
-                '
-                powershell.exe -NoProfile -NonInteractive -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd)))
-              }
-            }
-          }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm run test -w packages/daemon -- test/windows-owned-text-temp.test.ts --reporter=verbose
